@@ -288,7 +288,7 @@ Registers a catch-all handler invoked for every dispatched event.
 func (d *EventDispatcher) Dispatch(ctx context.Context, envelope EventEnvelope[any]) error
 ```
 
-Dispatches an event to all matching handlers. Pattern matching resolves exact, entity wildcard (`user.*`), action wildcard (`*.created`), full wildcard (`*.*`), and registered wildcard handlers. All handlers run in parallel. Returns a combined error if any handler fails.
+Dispatches an event to all matching handlers. Pattern matching resolves exact, entity wildcard (`user.*`), action wildcard (`*.created`), full wildcard (`*.*`), and registered wildcard handlers. All handlers run in parallel, and every one runs to completion even when another fails. If any handler fails, returns one error that wraps every handler's error through `errors.Join`, so `errors.Is` and `errors.As` match each of them. The message starts with `dispatch errors:` and lists one handler error per line, each prefixed with the event type. It does not name the handler that failed.
 
 #### `RegisterType[T]`
 
@@ -432,7 +432,62 @@ Registers entities for the next commit. Validates all entities before tracking a
 func (uow *SimpleUnitOfWork) Commit(ctx context.Context) error
 ```
 
-Persists all uncommitted events from tracked entities. For each aggregate, calls `EventStore.Append` with the expected version captured at `Track` time. On success, clears uncommitted events and tracking. If a dispatcher was provided, dispatches all persisted events (dispatch errors are non-fatal). On persistence failure, calls `Rollback`.
+Persists all uncommitted events from tracked entities. For each aggregate, calls `EventStore.Append` with the expected version captured at `Track` time. On success, clears uncommitted events and tracking. If a dispatcher was provided, dispatches all persisted events under `context.WithoutCancel(ctx)`, so a caller that goes away after the append cannot cancel the handlers; the caller's context values still reach them. That also drops the caller's deadline: each event's dispatch is bounded only by `DispatchDefaults.Timeout`, when one is set (see `SetDispatchDefaults`). Dispatch errors are non-fatal: every event is dispatched, `Commit` returns nil, and each failed event is passed to the dispatch error handler — the unit's own (see `SetDispatchErrorHandler`), else `DispatchDefaults.ErrorHandler`, else a log line at error level through `slog.Default()`. On persistence failure, calls `Rollback`.
+
+#### `SetDispatchErrorHandler`
+
+```go
+type DispatchErrorHandler func(ctx context.Context, event domain.EventEnvelope[any], err error)
+
+func (uow *SimpleUnitOfWork) SetDispatchErrorHandler(handler DispatchErrorHandler)
+```
+
+Sets this unit's handler, which `Commit` calls once for every stored event whose dispatch failed. It overrides `DispatchDefaults.ErrorHandler` for this unit. A `nil` handler restores the fallback: the package default handler, or, when none is set, a log line at error level through `slog.Default()`.
+
+`err` wraps the error of each handler that failed for that event, so `errors.Is` and `errors.As` match any of them; it does not say which handler failed. When the dispatch timeout cut the event off, `err` also names the timeout, and matches `context.DeadlineExceeded` when the handler returned its context's error. `ctx` carries the caller's values without its cancellation, its deadline or the dispatch timeout, so the handler can do its own I/O. The handler runs synchronously inside `Commit`, so it must not block for long. A panic in it is recovered: the original dispatch error and the panic are both logged through `slog.Default()`, and `Commit` still returns nil.
+
+### Package-level dispatch defaults
+
+Every `SimpleUnitOfWork` reads these when it dispatches, including units built before they were set. This is the one place a service configures dispatch for every unit of work it builds, however many call sites build one.
+
+#### `DispatchDefaults`
+
+```go
+type DispatchDefaults struct {
+    ErrorHandler DispatchErrorHandler // nil: log through slog.Default()
+    Timeout      time.Duration        // <= 0: no timeout
+}
+```
+
+`ErrorHandler` receives the dispatch failures of every unit that has no handler of its own. `Timeout`, when greater than zero, bounds the dispatch of each committed event: its handlers run under `context.WithTimeout(context.WithoutCancel(ctx), Timeout)`, and a handler cut off by it is reported to the error handler like any other failure. The bound works through the context, so a handler that ignores its `ctx` is not cut off. The zero value is the built-in behavior: no timeout, failures logged through `slog.Default()`.
+
+#### `SetDispatchDefaults`
+
+```go
+func SetDispatchDefaults(defaults DispatchDefaults) DispatchDefaults
+```
+
+Sets the defaults for every `SimpleUnitOfWork` in the process and returns the previous ones. Safe to call concurrently with `Commit`; a `Commit` already dispatching keeps the defaults it started with. Call it once at startup — for example, to send dispatch failures to a service's own structured logger and bound each event's dispatch at 30 seconds:
+
+```go
+application.SetDispatchDefaults(application.DispatchDefaults{ErrorHandler: application.NewSlogDispatchErrorHandler(logger), Timeout: 30 * time.Second})
+```
+
+#### `CurrentDispatchDefaults`
+
+```go
+func CurrentDispatchDefaults() DispatchDefaults
+```
+
+Returns the defaults in effect.
+
+#### `NewSlogDispatchErrorHandler`
+
+```go
+func NewSlogDispatchErrorHandler(logger *slog.Logger) DispatchErrorHandler
+```
+
+Returns a handler that logs each failure at error level through `logger`, with the event's id, type, aggregate id, sequence number and transaction id. A `nil` logger logs through `slog.Default()`, which is the built-in default.
 
 #### `Rollback`
 

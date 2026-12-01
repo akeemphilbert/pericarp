@@ -128,7 +128,7 @@ This same pattern matching is used by both the EventDispatcher and the CommandDi
 
 ### Parallel execution
 
-The EventDispatcher runs all matching handlers concurrently using `errgroup`. All handlers complete regardless of individual errors — errors are collected and returned together.
+The EventDispatcher runs all matching handlers concurrently using `errgroup`. All handlers complete regardless of individual errors — errors are collected and returned together, joined with `errors.Join`, so a caller can still match one handler's error with `errors.Is` or `errors.As`.
 
 The CommandDispatcher offers two strategies:
 - **AsyncCommandDispatcher** — same concurrent approach, but results stream to a `Watchable`
@@ -143,6 +143,29 @@ When `SimpleUnitOfWork.Commit()` succeeds in persisting events, it then dispatch
 3. Making dispatch fatal would mean transient handler errors could prevent persistence
 
 This follows the eventual consistency model: persistence is the source of truth, and dispatch is a best-effort notification.
+
+Two things keep "best-effort" from becoming "silent":
+
+- Dispatch runs under `context.WithoutCancel(ctx)`. Once the append has succeeded, a request that ends (a gateway timeout, a client disconnect) must not cancel the synchronous handlers that bring projections up to date — otherwise the read side falls behind the store with nothing to show for it.
+- Every dispatch failure is reported, one call per failed event: to the unit's own handler (`SetDispatchErrorHandler`), else to the package default handler (`SetDispatchDefaults`), else to `slog.Default()` at error level. The error wraps each failing handler's error, so the handler can branch on it with `errors.Is`; it does not say which handler failed. A panic in the error handler is recovered and logged, because the events are already stored and a panic escaping `Commit` would turn a saved write into a failed request that the client retries.
+
+### The dispatch-handler contract
+
+Dropping the caller's cancellation also drops its deadline. Before, a projection handler that wrote through `db.WithContext(ctx)` was bounded by the request; now nothing bounds it unless something is configured. A handler that hangs — a database lock wait, a wedged graph store — holds `Commit`, and the request goroutine with it, for as long as it hangs. So a handler registered on a dispatcher that a `SimpleUnitOfWork` dispatches to must do one of two things:
+
+- **Bound its own I/O.** Put a `context.WithTimeout` around any call that can wait, or
+- **Honor `ctx` and rely on the configured timeout.** Set `DispatchDefaults.Timeout` at startup. Each event's handlers then run under a context that expires after that timeout, and a handler cut off by it is reported to the error handler as a failure, like any other.
+
+Either way, a handler must not block forever, and it must return when its `ctx` is done. The timeout works only through the context: Go cannot stop a goroutine from outside, so a handler that ignores `ctx` is not cut off by it.
+
+### What detached dispatch does not cover: a process that dies
+
+Detached dispatch survives the caller going away — a client disconnect, a gateway timeout. It does not survive the process going away. Dispatch is synchronous, in memory, and after the append: if the process is killed between the append and the end of dispatch (an out-of-memory kill, `SIGKILL`, a desktop app quit that does not drain in-flight requests, a crash), the events are in the store and the read model is not. The error handler never runs, so no log line records it. That is the original symptom, through a different door.
+
+A graceful stop (`http.Server.Shutdown`, which waits for in-flight requests) closes that window for the synchronous path. Nothing closes it for a hard kill. A read model that must never stay behind the store needs one of:
+
+- the opt-in `subscriptions` runtime, which projects from the store's ordered feed and keeps a checkpoint, so it resumes after a restart; or
+- a replay or reprojection from the store after an unclean stop, or a drift check that compares each projected row with the store's version for its aggregate.
 
 ## The Watchable Pattern
 

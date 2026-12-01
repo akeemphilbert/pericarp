@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -182,6 +183,8 @@ func joinEventParts(parts []string) string {
 // Dispatch dispatches an event to all registered handlers for the event type and matching patterns.
 // Handlers are executed in parallel using goroutines.
 // If any handler returns an error, it is collected and returned after all handlers complete.
+// The returned error wraps every handler's error (through errors.Join), so errors.Is and
+// errors.As match each of them; its message lists them one per line.
 // Pattern matching: "user.created" triggers handlers for "user.created", "user.*", "*.created", and "*.*"
 func (d *EventDispatcher) Dispatch(ctx context.Context, envelope EventEnvelope[any]) error {
 	d.mu.RLock()
@@ -236,9 +239,10 @@ func (d *EventDispatcher) Dispatch(ctx context.Context, envelope EventEnvelope[a
 		errsMu.Unlock()
 	}
 
-	// Return all collected errors
+	// Return all collected errors. errors.Join keeps each one reachable, so a
+	// caller can match a handler's own error with errors.Is or errors.As.
 	if len(errs) > 0 {
-		return fmt.Errorf("dispatch errors: %v", errs)
+		return fmt.Errorf("dispatch errors: %w", errors.Join(errs...))
 	}
 
 	return nil
