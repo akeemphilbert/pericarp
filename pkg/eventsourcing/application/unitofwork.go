@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"github.com/segmentio/ksuid"
@@ -33,12 +36,86 @@ type UnitOfWork interface {
 
 // DispatchErrorHandler receives a dispatch failure from SimpleUnitOfWork.Commit.
 // It is called once for every event whose dispatch returned an error, after
-// that event was stored; err carries every handler error for that event. ctx
-// is the context the event was dispatched under: the caller's values, without
-// its cancellation or deadline.
+// that event was stored. err wraps the error of each handler that failed for
+// that event, so errors.Is and errors.As match any of them; it does not say
+// which handler failed. When a dispatch timeout cut the event off, err also
+// matches context.DeadlineExceeded (provided the handler returned its
+// context's error) and its message names the timeout.
+//
+// ctx carries the caller's values, without its cancellation, its deadline or
+// the dispatch timeout, so the handler can still do its own I/O.
 //
 // The handler runs synchronously inside Commit, so it must not block for long.
+// A panic in it is recovered: the original dispatch error and the panic are
+// both logged through slog.Default(), and Commit still returns nil.
 type DispatchErrorHandler func(ctx context.Context, event domain.EventEnvelope[any], err error)
+
+// DispatchDefaults configures dispatch for every SimpleUnitOfWork, including
+// ones built before the defaults were set: Commit reads them each time it
+// dispatches. The zero value is the built-in behavior.
+type DispatchDefaults struct {
+	// ErrorHandler receives every dispatch failure of a unit of work that has
+	// no handler of its own (see SimpleUnitOfWork.SetDispatchErrorHandler).
+	// nil logs each failure at error level through slog.Default().
+	ErrorHandler DispatchErrorHandler
+
+	// Timeout bounds the dispatch of each committed event. When it is greater
+	// than zero, the event's handlers run under a context that expires after
+	// Timeout, and a handler cut off by it is reported to the error handler
+	// like any other failure. Zero or less means no timeout. The bound works
+	// through the context: a handler that ignores its ctx is not cut off.
+	Timeout time.Duration
+}
+
+// dispatchDefaults holds the package-level DispatchDefaults. nil means the
+// zero value.
+var dispatchDefaults atomic.Pointer[DispatchDefaults]
+
+// SetDispatchDefaults sets the dispatch defaults for every SimpleUnitOfWork in
+// the process and returns the previous ones. It is safe to call concurrently
+// with Commit; a Commit already dispatching keeps the defaults it started with.
+// Call it once at startup:
+//
+//	application.SetDispatchDefaults(application.DispatchDefaults{
+//		ErrorHandler: application.NewSlogDispatchErrorHandler(logger),
+//		Timeout:      30 * time.Second,
+//	})
+func SetDispatchDefaults(defaults DispatchDefaults) DispatchDefaults {
+	previous := dispatchDefaults.Swap(&defaults)
+	if previous == nil {
+		return DispatchDefaults{}
+	}
+	return *previous
+}
+
+// CurrentDispatchDefaults returns the dispatch defaults in effect.
+func CurrentDispatchDefaults() DispatchDefaults {
+	if current := dispatchDefaults.Load(); current != nil {
+		return *current
+	}
+	return DispatchDefaults{}
+}
+
+// NewSlogDispatchErrorHandler returns a DispatchErrorHandler that logs each
+// failure at error level through logger, with the event's id, type,
+// aggregate id, sequence number and transaction id. A nil logger logs through
+// slog.Default() at the time of each failure, which is the built-in default.
+func NewSlogDispatchErrorHandler(logger *slog.Logger) DispatchErrorHandler {
+	return func(ctx context.Context, event domain.EventEnvelope[any], err error) {
+		l := logger
+		if l == nil {
+			l = slog.Default()
+		}
+		l.ErrorContext(ctx, "pericarp: event stored but dispatch failed; projections may be behind the event store",
+			slog.String("event_id", event.ID),
+			slog.String("event_type", event.EventType),
+			slog.String("aggregate_id", event.AggregateID),
+			slog.Int("sequence_no", event.SequenceNo),
+			slog.String("transaction_id", event.TransactionID),
+			slog.Any("error", err),
+		)
+	}
+}
 
 // SimpleUnitOfWork is the default implementation of UnitOfWork.
 // It provides atomic event persistence across multiple entities with optimistic concurrency control.
@@ -64,26 +141,19 @@ func NewSimpleUnitOfWork(eventStore domain.EventStore, dispatcher *domain.EventD
 }
 
 // SetDispatchErrorHandler sets the handler that receives each event whose
-// dispatch failed after a successful commit. A nil handler restores the
-// default, which logs every such failure at error level through
-// slog.Default(), so a failed projection is visible without any setup.
+// dispatch failed after a successful commit of this unit of work. It overrides
+// DispatchDefaults.ErrorHandler for this unit only. A nil handler restores the
+// fallback: the package default handler when one is set, and otherwise logging
+// at error level through slog.Default(), so a failed projection is visible
+// without any setup.
 func (uow *SimpleUnitOfWork) SetDispatchErrorHandler(handler DispatchErrorHandler) {
 	uow.mu.Lock()
 	defer uow.mu.Unlock()
 	uow.onDispatchError = handler
 }
 
-// logDispatchError is the default DispatchErrorHandler.
-func logDispatchError(ctx context.Context, event domain.EventEnvelope[any], err error) {
-	slog.Default().ErrorContext(ctx, "pericarp: event stored but dispatch failed; projections may be behind the event store",
-		slog.String("event_id", event.ID),
-		slog.String("event_type", event.EventType),
-		slog.String("aggregate_id", event.AggregateID),
-		slog.Int("sequence_no", event.SequenceNo),
-		slog.String("transaction_id", event.TransactionID),
-		slog.Any("error", err),
-	)
-}
+// logDispatchError is the built-in DispatchErrorHandler.
+var logDispatchError = NewSlogDispatchErrorHandler(nil)
 
 // Track registers one or more entities to be included in the unit of work.
 func (uow *SimpleUnitOfWork) Track(entities ...domain.Entity) error {
@@ -201,7 +271,11 @@ func (uow *SimpleUnitOfWork) Commit(ctx context.Context) error {
 	uow.mu.Unlock()
 
 	if dispatcher != nil && len(allEvents) > 0 {
-		dispatchCommitted(ctx, dispatcher, onDispatchError, allEvents)
+		defaults := CurrentDispatchDefaults()
+		if onDispatchError == nil {
+			onDispatchError = defaults.ErrorHandler
+		}
+		dispatchCommitted(ctx, dispatcher, onDispatchError, defaults.Timeout, allEvents)
 	}
 
 	return nil
@@ -213,23 +287,60 @@ func (uow *SimpleUnitOfWork) Commit(ctx context.Context) error {
 // has succeeded the events exist, and a caller that goes away now (a gateway
 // timeout, a client disconnect) must not cancel the synchronous handlers that
 // bring projections up to date with them. The caller's values still reach the
-// handlers.
+// handlers. Dropping the caller's deadline also drops its bound, so a timeout
+// greater than zero puts a bound of its own on each event's dispatch.
 //
 // A dispatch failure does not fail the commit: the events are persisted, and
 // failing Commit would invite the caller to retry a write that already
 // happened. Every event is dispatched even when an earlier one failed, and
 // every failure goes to onDispatchError — or, when that is nil, to
 // logDispatchError.
-func dispatchCommitted(ctx context.Context, dispatcher *domain.EventDispatcher, onDispatchError DispatchErrorHandler, events []domain.EventEnvelope[any]) {
-	dispatchCtx := context.WithoutCancel(ctx)
+func dispatchCommitted(ctx context.Context, dispatcher *domain.EventDispatcher, onDispatchError DispatchErrorHandler, timeout time.Duration, events []domain.EventEnvelope[any]) {
+	detached := context.WithoutCancel(ctx)
 	if onDispatchError == nil {
 		onDispatchError = logDispatchError
 	}
 	for _, event := range events {
-		if err := dispatcher.Dispatch(dispatchCtx, event); err != nil {
-			onDispatchError(dispatchCtx, event, err)
+		if err := dispatchOne(detached, dispatcher, timeout, event); err != nil {
+			reportDispatchError(detached, onDispatchError, event, err)
 		}
 	}
+}
+
+// dispatchOne dispatches one event under detached, bounded by timeout when it
+// is greater than zero.
+func dispatchOne(detached context.Context, dispatcher *domain.EventDispatcher, timeout time.Duration, event domain.EventEnvelope[any]) error {
+	if timeout <= 0 {
+		return dispatcher.Dispatch(detached, event)
+	}
+	dispatchCtx, cancel := context.WithTimeout(detached, timeout)
+	defer cancel()
+	err := dispatcher.Dispatch(dispatchCtx, event)
+	if err != nil && dispatchCtx.Err() != nil {
+		return fmt.Errorf("%w (dispatch timeout of %s exceeded)", err, timeout)
+	}
+	return err
+}
+
+// reportDispatchError passes one dispatch failure to handler. The event is
+// already stored, so a panic in handler must not escape Commit: it would turn
+// a saved write into a failed request and invite a retry. A panic is
+// recovered, and the original failure and the panic are both logged through
+// slog.Default().
+func reportDispatchError(ctx context.Context, handler DispatchErrorHandler, event domain.EventEnvelope[any], err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logDispatchError(ctx, event, err)
+			slog.Default().ErrorContext(ctx, "pericarp: dispatch error handler panicked; the dispatch error was logged by default in its place",
+				slog.String("event_id", event.ID),
+				slog.String("event_type", event.EventType),
+				slog.String("aggregate_id", event.AggregateID),
+				slog.Any("panic", r),
+				slog.String("stack", string(debug.Stack())),
+			)
+		}
+	}()
+	handler(ctx, event, err)
 }
 
 // Rollback clears the tracking of entities without clearing their uncommitted events.

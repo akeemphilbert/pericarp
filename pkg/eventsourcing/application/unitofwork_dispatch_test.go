@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +59,7 @@ func recordTwoEntities(t *testing.T, uow *application.SimpleUnitOfWork, eventsPe
 	}
 	for _, entity := range []*TestEntity{entity1, entity2} {
 		for i := 0; i < eventsPerEntity; i++ {
-			eventType := "test.e" + string(rune('0'+i))
+			eventType := "test.e" + strconv.Itoa(i)
 			if err := entity.RecordEvent(map[string]string{"n": eventType}, eventType); err != nil {
 				t.Fatalf("Failed to record event: %v", err)
 			}
@@ -242,6 +243,7 @@ func TestCommit_DispatchErrorsReachTheHook(t *testing.T) {
 // is process-global, so it cannot run in parallel. As a top-level sequential
 // test it runs before any parallel test in the package is released.
 func TestCommit_DispatchErrorLoggedByDefault(t *testing.T) {
+	useDispatchDefaults(t, application.DispatchDefaults{})
 	var buf bytes.Buffer
 	var bufMu sync.Mutex
 	previous := slog.Default()
