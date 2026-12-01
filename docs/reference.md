@@ -432,7 +432,17 @@ Registers entities for the next commit. Validates all entities before tracking a
 func (uow *SimpleUnitOfWork) Commit(ctx context.Context) error
 ```
 
-Persists all uncommitted events from tracked entities. For each aggregate, calls `EventStore.Append` with the expected version captured at `Track` time. On success, clears uncommitted events and tracking. If a dispatcher was provided, dispatches all persisted events (dispatch errors are non-fatal). On persistence failure, calls `Rollback`.
+Persists all uncommitted events from tracked entities. For each aggregate, calls `EventStore.Append` with the expected version captured at `Track` time. On success, clears uncommitted events and tracking. If a dispatcher was provided, dispatches all persisted events under `context.WithoutCancel(ctx)`, so a caller that goes away after the append cannot cancel the handlers; the caller's context values still reach them. Dispatch errors are non-fatal: every event is dispatched, `Commit` returns nil, and each failed event is passed to the dispatch error handler (see `SetDispatchErrorHandler`). On persistence failure, calls `Rollback`.
+
+#### `SetDispatchErrorHandler`
+
+```go
+type DispatchErrorHandler func(ctx context.Context, event domain.EventEnvelope[any], err error)
+
+func (uow *SimpleUnitOfWork) SetDispatchErrorHandler(handler DispatchErrorHandler)
+```
+
+Sets the handler `Commit` calls once for every stored event whose dispatch failed. `err` carries every handler error for that event. The default (and a `nil` handler) logs each failure at error level through `slog.Default()`.
 
 #### `Rollback`
 

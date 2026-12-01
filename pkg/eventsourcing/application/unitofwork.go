@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
@@ -22,6 +23,7 @@ type UnitOfWork interface {
 	// Commit persists all uncommitted events from all tracked entities atomically.
 	// If any entity fails to persist, the entire commit fails and rollback occurs.
 	// After successful persistence, events are optionally dispatched via EventDispatcher.
+	// A dispatch failure does not fail a commit whose events are already stored.
 	Commit(ctx context.Context) error
 
 	// Rollback clears the tracking of entities without clearing their uncommitted events.
@@ -29,11 +31,21 @@ type UnitOfWork interface {
 	Rollback() error
 }
 
+// DispatchErrorHandler receives a dispatch failure from SimpleUnitOfWork.Commit.
+// It is called once for every event whose dispatch returned an error, after
+// that event was stored; err carries every handler error for that event. ctx
+// is the context the event was dispatched under: the caller's values, without
+// its cancellation or deadline.
+//
+// The handler runs synchronously inside Commit, so it must not block for long.
+type DispatchErrorHandler func(ctx context.Context, event domain.EventEnvelope[any], err error)
+
 // SimpleUnitOfWork is the default implementation of UnitOfWork.
 // It provides atomic event persistence across multiple entities with optimistic concurrency control.
 type SimpleUnitOfWork struct {
 	eventStore       domain.EventStore
 	dispatcher       *domain.EventDispatcher
+	onDispatchError  DispatchErrorHandler
 	entities         map[string]domain.Entity
 	expectedVersions map[string]int
 	mu               sync.RWMutex
@@ -49,6 +61,28 @@ func NewSimpleUnitOfWork(eventStore domain.EventStore, dispatcher *domain.EventD
 		entities:         make(map[string]domain.Entity),
 		expectedVersions: make(map[string]int),
 	}
+}
+
+// SetDispatchErrorHandler sets the handler that receives each event whose
+// dispatch failed after a successful commit. A nil handler restores the
+// default, which logs every such failure at error level through
+// slog.Default(), so a failed projection is visible without any setup.
+func (uow *SimpleUnitOfWork) SetDispatchErrorHandler(handler DispatchErrorHandler) {
+	uow.mu.Lock()
+	defer uow.mu.Unlock()
+	uow.onDispatchError = handler
+}
+
+// logDispatchError is the default DispatchErrorHandler.
+func logDispatchError(ctx context.Context, event domain.EventEnvelope[any], err error) {
+	slog.Default().ErrorContext(ctx, "pericarp: event stored but dispatch failed; projections may be behind the event store",
+		slog.String("event_id", event.ID),
+		slog.String("event_type", event.EventType),
+		slog.String("aggregate_id", event.AggregateID),
+		slog.Int("sequence_no", event.SequenceNo),
+		slog.String("transaction_id", event.TransactionID),
+		slog.Any("error", err),
+	)
 }
 
 // Track registers one or more entities to be included in the unit of work.
@@ -141,6 +175,7 @@ func (uow *SimpleUnitOfWork) Commit(ctx context.Context) error {
 		expectedVersions[k] = v
 	}
 	dispatcher := uow.dispatcher
+	onDispatchError := uow.onDispatchError
 	uow.mu.Unlock()
 
 	// Persist events for each aggregate with optimistic concurrency control
@@ -165,19 +200,36 @@ func (uow *SimpleUnitOfWork) Commit(ctx context.Context) error {
 	uow.expectedVersions = make(map[string]int)
 	uow.mu.Unlock()
 
-	// Dispatch events if dispatcher is provided
 	if dispatcher != nil && len(allEvents) > 0 {
-		for _, event := range allEvents {
-			if err := dispatcher.Dispatch(ctx, event); err != nil {
-				// Events are already persisted, so dispatch errors don't fail the commit
-				// This follows eventual consistency model
-				// Log or handle dispatch errors as needed
-				_ = err // Dispatch errors are non-fatal
-			}
-		}
+		dispatchCommitted(ctx, dispatcher, onDispatchError, allEvents)
 	}
 
 	return nil
+}
+
+// dispatchCommitted dispatches events that are already stored.
+//
+// The events are dispatched under context.WithoutCancel(ctx). Once the Append
+// has succeeded the events exist, and a caller that goes away now (a gateway
+// timeout, a client disconnect) must not cancel the synchronous handlers that
+// bring projections up to date with them. The caller's values still reach the
+// handlers.
+//
+// A dispatch failure does not fail the commit: the events are persisted, and
+// failing Commit would invite the caller to retry a write that already
+// happened. Every event is dispatched even when an earlier one failed, and
+// every failure goes to onDispatchError — or, when that is nil, to
+// logDispatchError.
+func dispatchCommitted(ctx context.Context, dispatcher *domain.EventDispatcher, onDispatchError DispatchErrorHandler, events []domain.EventEnvelope[any]) {
+	dispatchCtx := context.WithoutCancel(ctx)
+	if onDispatchError == nil {
+		onDispatchError = logDispatchError
+	}
+	for _, event := range events {
+		if err := dispatcher.Dispatch(dispatchCtx, event); err != nil {
+			onDispatchError(dispatchCtx, event, err)
+		}
+	}
 }
 
 // Rollback clears the tracking of entities without clearing their uncommitted events.

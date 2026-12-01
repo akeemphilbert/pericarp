@@ -144,6 +144,11 @@ When `SimpleUnitOfWork.Commit()` succeeds in persisting events, it then dispatch
 
 This follows the eventual consistency model: persistence is the source of truth, and dispatch is a best-effort notification.
 
+Two things keep "best-effort" from becoming "silent":
+
+- Dispatch runs under `context.WithoutCancel(ctx)`. Once the append has succeeded, a request that ends (a gateway timeout, a client disconnect) must not cancel the synchronous handlers that bring projections up to date — otherwise the read side falls behind the store with nothing to show for it.
+- Every dispatch failure is reported, one call per failed event: to the handler set with `SetDispatchErrorHandler`, or by default to `slog.Default()` at error level.
+
 ## The Watchable Pattern
 
 The `Watchable` returned by `CommandDispatcher.Dispatch()` solves a specific problem: a REST controller needs to return a response, but a command might trigger multiple receivers (validation, persistence, notifications, analytics).
