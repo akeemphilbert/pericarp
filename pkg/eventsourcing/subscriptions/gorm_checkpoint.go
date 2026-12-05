@@ -274,19 +274,47 @@ type txContextKey struct{}
 // group once.
 //
 // The writers that honour an attached transaction are the ones that read it
-// with TxFromContext: infrastructure.GormEventStore.Append (each append joins
-// tx behind a savepoint of its own, so a failed append — a version conflict,
-// say — rolls back only itself and leaves tx usable) and GormParkingLot.Park.
-// Both join tx only when it was begun on the same connection pool as their own
-// *gorm.DB; a transaction on another database is ignored and they write as if
-// none were attached. Stores that are not GORM-backed ignore it.
+// with TxFromContext. infrastructure.GormEventStore.Append joins tx only when
+// tx is a transaction (the handle Begin returned) begun on the same connection
+// pool as the store's *gorm.DB; each joined append runs behind a savepoint of
+// its own, so a failed append — a version conflict, say — rolls back only
+// itself and leaves tx usable. Append refuses, with an error, a handle on its
+// pool that is not a transaction. It does not join a transaction on another
+// pool — another database, or a session opened with PrepareStmt, which GORM
+// gives a pool wrapper of its own — and then commits each append on its own
+// and logs that once per store, at warn level, through the GORM logger of the
+// store's *gorm.DB. GormParkingLot.Park writes through tx when tx is on its
+// own pool and ignores it, without logging, otherwise. Stores that are not
+// GORM-backed ignore the attachment.
 //
 // The caller owns tx: it begins it, and it alone commits or rolls it back.
-// Until then nothing written through it is visible to other connections.
+// Until then nothing written through it is visible to other connections, and
+// the store's reads (GetEvents, GetCurrentVersion, GetEventByID, and so any
+// repository load built on them) do not join it either: they do not see the
+// group's own writes. Keep each aggregate in memory across the group instead
+// of reloading it.
+//
+// Use the returned context from one goroutine at a time. Every joined append
+// opens and releases a savepoint on tx, and two appends running at once
+// interleave them: one append's rollback to its savepoint can undo the
+// other's insert, and one append's release can commit the other's insert into
+// tx while the other still returns an error. That includes dispatch handlers:
+// an EventDispatcher runs an event's handlers in parallel, so no more than one
+// handler of an event may write through TxFromContext.
+//
+// The returned context outlives tx. Once the caller commits or rolls back, a
+// write under the context fails; context.WithoutCancel and the dispatch
+// contexts derived from it keep the value, so do not reuse the context, or
+// one derived from it, after tx ends.
+//
 // SimpleUnitOfWork.Commit dispatches its events once its appends return, which
-// under an attached transaction is before the caller commits; a dispatch
-// handler that writes through TxFromContext joins the same group, and one that
-// writes anywhere else is not undone by the caller's rollback.
+// under an attached transaction is before the caller commits, and it clears
+// each tracked aggregate's uncommitted events. If the caller later rolls tx
+// back, the handlers have already run and their effects outside tx stand, and
+// every aggregate the unit of work committed is ahead of the store: reload it
+// before a retry. A caller that may roll back can build its units of work with
+// a nil dispatcher for the group and dispatch the events once, after its own
+// commit.
 //
 // A nil tx detaches: TxFromContext on the returned context returns nil, even
 // when ctx carried a transaction, and the writers behave as they do with none

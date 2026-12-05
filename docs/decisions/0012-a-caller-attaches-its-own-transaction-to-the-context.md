@@ -3,7 +3,7 @@ layout: default
 title: "0012. Caller-attached transaction"
 parent: Decisions
 nav_order: 12
-status: proposed
+status: accepted
 date: 2026-12-05
 decision-makers: aphilbert
 ---
@@ -34,6 +34,13 @@ how to let that caller in without changing the store contract.
 - `SimpleUnitOfWork.Commit` already passes its context to `Append`, so a
   context-carried transaction reaches every append without touching the unit of
   work.
+- No silent degradation ([Article IV](../../CONSTITUTION.md#article-iv--optional-capabilities-are-declared-and-refused-loudly),
+  [Article VI](../../CONSTITUTION.md#article-vi--no-silent-failures)): a caller
+  that attached a transaction asked for a group, so a handle the store cannot
+  join must not be dropped without a word. But the subscriber runtime relies on
+  a store built on another database NOT joining the batch transaction and
+  committing on its own, so a transaction on another pool cannot become an
+  error for every caller.
 
 ## Considered options
 
@@ -53,6 +60,33 @@ that already exists and is already tested, it changes no existing signature,
 and the unit of work carries it for free through the context it already
 passes.
 
+With it, `GormEventStore.Append` decides what an attached handle gets:
+
+- **A transaction on the store's own pool is joined**, one savepoint per append.
+  "A transaction" means the handle's live connection (`Statement.ConnPool`)
+  commits and rolls back (`gorm.TxCommitter`).
+- **A handle on the store's own pool that is not a transaction is refused with
+  an error.** Attaching the database handle itself used to pass the pool check;
+  `Append` then ran the savepoint, the insert and the release through a handle
+  that hands each statement to whichever pooled connection is free. A test on
+  SQLite showed what that did: the append failed with "cannot start a
+  transaction within a transaction", wrote nothing, and left the database
+  usable. The refusal keeps that outcome — an error, nothing written — and
+  replaces the driver's message with one that names the mistake. It has no
+  exported sentinel: it is a programming error, not a condition a caller
+  branches on at run time.
+- **A transaction on another pool is not joined, and the store logs that once,
+  at warn level, through the GORM logger of its own `*gorm.DB`.** This is the
+  smallest loud signal that keeps existing callers working. An error would
+  break the subscriber runtime's cross-database case. A warning on every append
+  would flood the log of a subscriber that does this by design. A new logger
+  option would grow the exported surface when the store already has a logger —
+  the one GORM carries, which the store already uses for a failed Postgres
+  NOTIFY. Once per store is enough to tell a caller whose group silently was
+  not one. The cost: a deployment that runs that cross-database case on
+  purpose logs one warning per store, and a deployment whose GORM logger is set
+  below warn level sees nothing.
+
 ### Consequences
 
 - Good: a caller groups any number of appends — direct, or through several
@@ -63,20 +97,39 @@ passes.
   background runtime, because that is where the key and `TxFromContext` already
   live; a caller with no subscriber imports it for this alone.
 - Bad: `SimpleUnitOfWork.Commit` dispatches once its appends return, which under
-  a caller's transaction is before the caller commits. A dispatch handler that
-  writes outside the transaction is not undone by the caller's rollback. This
-  is documented on `ContextWithTx` and in the how-to, not changed.
-- Neutral: only GORM-backed writers honour the attachment. `MemoryStore`,
-  `FileStore` and `DynamoEventStore` ignore it; a later record may add a
-  declared capability (option 3) if a second store needs grouping.
+  a caller's transaction is before the caller commits, and it clears the
+  aggregates' uncommitted events. After a caller's rollback the handlers'
+  effects outside the transaction stand and the aggregates are ahead of the
+  store. This is documented on `ContextWithTx` and in the how-to, which
+  recommends a `nil` dispatcher for the group and one dispatch after the
+  caller's commit; the unit of work is not changed.
+- Bad: the attached transaction is shared state. Joined appends from two
+  goroutines interleave their savepoints, the store's reads do not join it, the
+  context is spent when the transaction ends, and on SQLite the group holds the
+  single write lock. Each is a documented limit, not a guard.
+- Bad: a transaction from a `PrepareStmt` session on the store's own database
+  is not joined, because GORM gives that session a pool wrapper of its own. It
+  is logged, not joined; unwrapping the pool to join it is left for a later
+  change.
+- Neutral: only GORM-backed writers honour the attachment, and only the event
+  store says when it does not. `GormParkingLot.Park` ignores a transaction on
+  another pool without logging, and `MemoryStore`, `FileStore` and
+  `DynamoEventStore` ignore any attachment. A later record may add a declared
+  capability (option 3) if a second store needs grouping.
 
 ### Confirmation
 
 `pkg/eventsourcing/subscriptions/tx_context_test.go`, under `make test`: two
 direct appends, and two unit-of-work commits, under one attached transaction
 are invisible until the caller ends it, then commit together or roll back
-together; a transaction on a foreign database is not joined; and a context with
-none attached returns nil. The existing ambient-append suite
+together; with a real dispatcher, the handlers run before the caller commits,
+and after the caller's rollback the store holds no event while the aggregate
+has no uncommitted events; the database handle itself is refused and writes
+nothing; a transaction on another database, or from a `PrepareStmt` session,
+is not joined and is logged once for two appends, and a joined one is not
+logged; an append under the context after the transaction ends fails; and a
+context with none attached returns nil. The SQLite and Postgres limits in the
+how-to are not exercised by these tests. The existing ambient-append suite
 (`gorm_ambient_append_test.go`) still covers the savepoint bracketing.
 
 ## Pros and cons of the options
@@ -101,8 +154,9 @@ none attached returns nil. The existing ambient-append suite
 
 - Good, because every store could declare whether it can group appends.
 - Bad, because adding a method to `EventStore` breaks every consumer that
-  implements it (Article X), and a new capability interface is a contract change
-  (Article XII) for a need only the GORM store can meet today.
+  implements it (Article X), and a new capability interface asks every store to
+  declare it and the others to refuse it (Article IV), for a need only the GORM
+  store can meet today.
 
 ### Option 4 — leave it unexported
 
@@ -115,6 +169,5 @@ none attached returns nil. The existing ambient-append suite
 
 Code: `pkg/eventsourcing/subscriptions/gorm_checkpoint.go` (`ContextWithTx`,
 `TxFromContext`), `pkg/eventsourcing/infrastructure/gorm_store.go` (`Append`,
-`appendInTx`), `pkg/eventsourcing/subscriptions/gorm_parking.go`. Tracked as
-bead wm-pyiix0. Usage: [How to append to several aggregates in one database
+`appendInTx`), `pkg/eventsourcing/subscriptions/gorm_parking.go`. Usage: [How to append to several aggregates in one database
 transaction](../how-to.md#how-to-append-to-several-aggregates-in-one-database-transaction).

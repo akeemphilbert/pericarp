@@ -34,7 +34,7 @@ decision.
 | [0009](0009-event-store-migration-via-portable-file.md) | Event-store migration is export → portable file → import | accepted | 2026-07-24 |
 | [0010](0010-session-account-scoping-flows-from-sign-in.md) | A session's account is fixed at sign-in, and the compiler forces every caller to say which | accepted | 2026-08-09 |
 | [0011](0011-compaction-archive-then-append-then-delete.md) | Compaction archives, fsyncs, appends the snapshot, and only then deletes | accepted | 2026-09-01 |
-| [0012](0012-a-caller-attaches-its-own-transaction-to-the-context.md) | A caller attaches its own transaction to the context, and the GORM store's appends join it | proposed | 2026-12-05 |
+| [0012](0012-a-caller-attaches-its-own-transaction-to-the-context.md) | A caller attaches its own transaction to the context, and the GORM store's appends join it | accepted | 2026-12-05 |
 
 ## Writing a record
 
