@@ -499,6 +499,30 @@ Clears entity tracking without clearing uncommitted events. The entities can be 
 
 ---
 
+## Package `subscriptions` — the transaction context
+
+`import "github.com/akeemphilbert/pericarp/pkg/eventsourcing/subscriptions"`
+
+The package's subscriber runtime is described in [ADR 0008](decisions/0008-crash-safe-subscriber-runtime.md). The two functions below carry a GORM transaction on a `context.Context`; they are usable with or without a subscriber.
+
+#### `ContextWithTx`
+
+```go
+func ContextWithTx(ctx context.Context, tx *gorm.DB) context.Context
+```
+
+Returns a copy of `ctx` that carries `tx`. Under the returned context, `GormEventStore.Append` and `GormParkingLot.Park` join `tx` instead of opening transactions of their own — but only when `tx` was begun on the same connection pool as their own `*gorm.DB`; a transaction on another database is ignored. Each joined append is bracketed by its own savepoint, so a failed append (a version conflict, say) rolls back only itself and leaves `tx` usable. The caller owns `tx`: it begins it, and it commits or rolls it back, and nothing written through it is visible to other connections until then. A `nil` `tx` detaches: `TxFromContext` then returns `nil`. Stores that are not GORM-backed ignore the attachment. See [How to append to several aggregates in one database transaction](how-to.md#how-to-append-to-several-aggregates-in-one-database-transaction).
+
+#### `TxFromContext`
+
+```go
+func TxFromContext(ctx context.Context) *gorm.DB
+```
+
+Returns the transaction attached to `ctx` — by `ContextWithTx`, or by a `GormCheckpointStore` batch for its handlers — or `nil` when none is attached.
+
+---
+
 ## Package `cqrs`
 
 `import "github.com/akeemphilbert/pericarp/pkg/cqrs"`

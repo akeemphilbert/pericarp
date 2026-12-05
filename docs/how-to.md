@@ -75,6 +75,35 @@ uow.Track(user, order, invoice)
 err := uow.Commit(ctx)
 ```
 
+### How to append to several aggregates in one database transaction
+
+With a `GormEventStore`, a caller that writes many aggregates in one burst can open one transaction, attach it to the context with `subscriptions.ContextWithTx`, and make every append — direct `Append` calls, or several `SimpleUnitOfWork.Commit` calls — under that context. Each append joins the transaction, and the group commits or rolls back once:
+
+```go
+tx := db.WithContext(ctx).Begin() // db is the *gorm.DB the GormEventStore was built on
+if tx.Error != nil {
+    return tx.Error
+}
+txCtx := subscriptions.ContextWithTx(ctx, tx)
+
+for _, aggregate := range aggregates {
+    uow := application.NewSimpleUnitOfWork(store, dispatcher)
+    if err := uow.Track(aggregate); err != nil {
+        _ = tx.Rollback() // err is the failure to report
+        return err
+    }
+    if err := uow.Commit(txCtx); err != nil {
+        _ = tx.Rollback() // err is the failure to report
+        return err
+    }
+}
+return tx.Commit().Error
+```
+
+The transaction must be begun on the store's own database — the same `*gorm.DB`, or one sharing its connection pool. A transaction on another database is ignored, and each append then commits on its own. A failed append rolls back only to its own savepoint, so the caller may carry on or roll back the whole group.
+
+`SimpleUnitOfWork.Commit` dispatches its events once its appends return, which here is before `tx.Commit`. A dispatch handler that writes through `subscriptions.TxFromContext(ctx)` joins the same transaction; a handler that writes anywhere else is not undone if the group rolls back.
+
 ### How to handle concurrency conflicts
 
 The EventStore uses optimistic concurrency control via `expectedVersion`. When a conflict is detected, reload and retry:

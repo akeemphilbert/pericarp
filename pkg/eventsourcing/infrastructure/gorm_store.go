@@ -47,10 +47,11 @@ func NewGormEventStore(db *gorm.DB) (*GormEventStore, error) {
 
 // Append appends events to the store for the given aggregate.
 // If expectedVersion is not -1, optimistic concurrency control is enforced within a transaction.
-// When the caller's context carries a subscription batch transaction
-// (subscriptions.TxFromContext) — e.g. a handler appending events from inside
-// its own batch — the append joins that transaction, bracketed by a savepoint,
-// instead of opening its own, and commits atomically with the batch.
+// When the caller's context carries a transaction (subscriptions.TxFromContext)
+// — a handler appending events from inside its own subscription batch, or a
+// caller that attached its own with subscriptions.ContextWithTx to group many
+// appends — the append joins that transaction, bracketed by a savepoint,
+// instead of opening its own, and commits atomically with it.
 func (s *GormEventStore) Append(ctx context.Context, aggregateID string, expectedVersion int, events ...domain.EventEnvelope[any]) error {
 	if len(events) == 0 {
 		return nil
