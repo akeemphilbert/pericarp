@@ -75,6 +75,43 @@ uow.Track(user, order, invoice)
 err := uow.Commit(ctx)
 ```
 
+### How to append to several aggregates in one database transaction
+
+With a `GormEventStore`, a caller that writes many aggregates in one burst can open one transaction, attach it to the context with `subscriptions.ContextWithTx`, and make every append — direct `Append` calls, or several `SimpleUnitOfWork.Commit` calls — under that context. Each append joins the transaction, and the group commits or rolls back once:
+
+```go
+tx := db.WithContext(ctx).Begin() // db is the *gorm.DB the GormEventStore was built on
+if tx.Error != nil {
+    return tx.Error
+}
+txCtx := subscriptions.ContextWithTx(ctx, tx)
+
+for _, aggregate := range aggregates {
+    // No dispatcher during the group: dispatch after tx.Commit (see below).
+    uow := application.NewSimpleUnitOfWork(store, nil)
+    if err := uow.Track(aggregate); err != nil {
+        _ = tx.Rollback() // err is the failure to report
+        return err
+    }
+    if err := uow.Commit(txCtx); err != nil {
+        _ = tx.Rollback() // err is the failure to report
+        return err
+    }
+}
+return tx.Commit().Error
+```
+
+The transaction must be begun on the store's own `*gorm.DB` — call `Begin` on it, or on a session derived from it without `PrepareStmt`, and attach the handle `Begin` returns. Attaching the `*gorm.DB` itself is refused: `Append` returns an error. A transaction on another connection pool — another database, or a `db.Session(&gorm.Session{PrepareStmt: true})` session, which GORM gives a pool wrapper of its own — is not joined: each append commits on its own, and the store logs that once, at warn level, through the GORM logger of its `*gorm.DB`. A failed append rolls back only to its own savepoint, so the caller may carry on or roll back the whole group.
+
+Before you group writes this way, know these limits:
+
+- **One goroutine at a time.** Every joined append opens and releases a savepoint on the one transaction. Two appends running at once interleave them: one can undo the other's insert, or commit it while the other still returns an error. An `EventDispatcher` runs an event's handlers in parallel, so no more than one handler of an event may write through `subscriptions.TxFromContext(ctx)`.
+- **The context dies with the transaction.** After `tx.Commit` or `tx.Rollback`, an append under `txCtx` fails. `context.WithoutCancel` keeps the value, so do not reuse `txCtx`, or any context derived from it, once the transaction has ended.
+- **Dispatch runs before your commit.** `SimpleUnitOfWork.Commit` dispatches its events once its appends return — here, before `tx.Commit` — and clears each aggregate's uncommitted events. If you then roll back, the handlers have already run and what they did outside the transaction stands, and every aggregate the unit of work committed is ahead of the store: reload it before you retry. If the group can roll back, build its units of work with a `nil` dispatcher, as the example does: collect each aggregate's `GetUncommittedEvents()` before its `uow.Commit`, and pass them to `dispatcher.Dispatch` once `tx.Commit` succeeds.
+- **Reads do not join.** `GetEvents`, `GetCurrentVersion`, `GetEventByID` and repository loads built on them read on another connection, so they do not see the group's own appends. Keep each aggregate in memory for the whole group instead of loading it again.
+- **SQLite has one writer.** The group holds the database's write lock from its first write until it ends, so every other writer waits. Begin it as an immediate transaction (with the `glebarez/sqlite` driver, `_txlock=immediate` in the DSN) so it takes the lock at `BEGIN` and not partway through. A dispatch handler that writes through its own handle instead of the attached transaction waits for the caller's own lock until the busy timeout expires, then fails. Keep groups short.
+- **Postgres** (cautions, not exercised by this repository's tests): appends are savepoint-bracketed but handler writes through `TxFromContext` are not, so one failed handler statement aborts the whole transaction and every later append in the group fails. Each joined append is one subtransaction, and past 64 in one transaction Postgres's per-session subtransaction cache overflows, which slows other sessions' snapshots; commit every few hundred appends rather than holding one transaction open for thousands. And `ReadAfter` withholds every event written by a transaction that is not older than the oldest transaction still open, so an open group delays every subscriber's feed until it ends.
+
 ### How to handle concurrency conflicts
 
 The EventStore uses optimistic concurrency control via `expectedVersion`. When a conflict is detected, reload and retry:

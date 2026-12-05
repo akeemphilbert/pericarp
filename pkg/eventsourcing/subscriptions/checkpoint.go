@@ -7,6 +7,12 @@
 // Synchronous in-commit dispatch via the UnitOfWork's EventDispatcher is
 // unaffected; this package is for consumers that need resumable, transactional
 // background processing.
+//
+// The transaction a database-backed batch hands its handlers travels on the
+// context (TxFromContext). ContextWithTx attaches one the same way outside a
+// subscriber, so a caller that writes many aggregates in one burst can make
+// every GormEventStore append join a single transaction it opened, and commit
+// the group once.
 package subscriptions
 
 import (

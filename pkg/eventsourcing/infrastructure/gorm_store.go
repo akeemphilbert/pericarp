@@ -24,7 +24,20 @@ type GormEventStore struct {
 	// savepointSeq names the savepoint each ambient-batch append brackets
 	// itself with; monotonic so nested appends within one batch never collide.
 	savepointSeq atomic.Uint64
+	// warnedNotJoined records that Append has already logged, through the
+	// db's GORM logger, an attached transaction it did not join (see
+	// warnNotJoined), so the warning is written once per store.
+	warnedNotJoined atomic.Bool
 }
+
+// errAttachedNotTransaction is returned by Append when the context carries a
+// *gorm.DB on the store's own connection pool that is not a transaction (the
+// database handle itself, say, instead of the handle Begin returned). It is a
+// programming error, not a runtime condition a caller branches on, so it has
+// no exported sentinel.
+var errAttachedNotTransaction = errors.New(
+	"pericarp: the *gorm.DB attached to the context (subscriptions.TxFromContext) is not a transaction; " +
+		"attach the handle Begin returned, not the database itself")
 
 // NewGormEventStore creates a new GORM-based event store and auto-migrates the
 // events table, including the global position column used by ReadAfter (and,
@@ -47,10 +60,16 @@ func NewGormEventStore(db *gorm.DB) (*GormEventStore, error) {
 
 // Append appends events to the store for the given aggregate.
 // If expectedVersion is not -1, optimistic concurrency control is enforced within a transaction.
-// When the caller's context carries a subscription batch transaction
-// (subscriptions.TxFromContext) — e.g. a handler appending events from inside
-// its own batch — the append joins that transaction, bracketed by a savepoint,
-// instead of opening its own, and commits atomically with the batch.
+// When the caller's context carries a transaction (subscriptions.TxFromContext)
+// — a handler appending events from inside its own subscription batch, or a
+// caller that attached its own with subscriptions.ContextWithTx to group many
+// appends — the append joins that transaction, bracketed by a savepoint,
+// instead of opening its own, and commits atomically with it. It joins only a
+// transaction begun on the store's own connection pool. A *gorm.DB on that
+// pool that is not a transaction is refused with an error. A transaction on
+// another pool is not joined: the append commits on its own, and the first
+// such append is logged at warn level through the GORM logger of the store's
+// *gorm.DB, once per store.
 func (s *GormEventStore) Append(ctx context.Context, aggregateID string, expectedVersion int, events ...domain.EventEnvelope[any]) error {
 	if len(events) == 0 {
 		return nil
@@ -87,8 +106,24 @@ func (s *GormEventStore) Append(ctx context.Context, aggregateID string, expecte
 	// batch already holds the database write lock (SQLite BEGIN IMMEDIATE) is an
 	// unresolvable self-wait that burns the whole busy_timeout before failing;
 	// joining the batch avoids it.
-	if tx := subscriptions.TxFromContext(ctx); tx != nil && tx.ConnPool == s.db.ConnPool {
-		return s.appendInTx(tx.WithContext(ctx), aggregateID, expectedVersion, models)
+	//
+	// The handle must also really be a transaction: its live connection
+	// (Statement.ConnPool) commits and rolls back. The database handle itself
+	// passes the pool check too, but its statements run on whichever pooled
+	// connection is free, so the savepoint, the insert and the release would
+	// not be bracketed together; that is refused with an error rather than
+	// half-joined. A transaction on another pool is not joined, and the first
+	// one this store sees is logged (warnNotJoined) rather than ignored
+	// silently, because a subscriber whose checkpoints live in another
+	// database relies on its appends committing on their own.
+	if tx := subscriptions.TxFromContext(ctx); tx != nil {
+		if tx.ConnPool == s.db.ConnPool {
+			if !isTransaction(tx) {
+				return errAttachedNotTransaction
+			}
+			return s.appendInTx(tx.WithContext(ctx), aggregateID, expectedVersion, models)
+		}
+		s.warnNotJoined(ctx)
 	}
 
 	if expectedVersion == -1 {
@@ -98,6 +133,32 @@ func (s *GormEventStore) Append(ctx context.Context, aggregateID string, expecte
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return s.appendCheckingVersion(tx, aggregateID, expectedVersion, models)
 	})
+}
+
+// isTransaction reports whether tx is a transaction handle — one whose live
+// connection commits and rolls back — rather than a database handle.
+func isTransaction(tx *gorm.DB) bool {
+	if tx.Statement == nil {
+		return false
+	}
+	_, ok := tx.Statement.ConnPool.(gorm.TxCommitter)
+	return ok
+}
+
+// warnNotJoined logs, once per store, that Append found a transaction on the
+// context but did not join it because it belongs to another connection pool —
+// another database, or a session opened with PrepareStmt, which wraps the pool
+// — so each append commits on its own. The log goes through the GORM logger of
+// the *gorm.DB the store was built on, at warn level.
+func (s *GormEventStore) warnNotJoined(ctx context.Context) {
+	if s.db.Logger == nil || !s.warnedNotJoined.CompareAndSwap(false, true) {
+		return
+	}
+	s.db.Logger.Warn(ctx,
+		"pericarp: GormEventStore.Append did not join the transaction attached to the context "+
+			"(subscriptions.TxFromContext): it was begun on a different connection pool than the store's *gorm.DB "+
+			"(another database, or a session with PrepareStmt), so each append commits on its own. "+
+			"Logged once per store.")
 }
 
 // appendCheckingVersion enforces optimistic concurrency (expectedVersion != -1)

@@ -118,7 +118,7 @@ func (g *GormParkingLot) Replay(ctx context.Context, subscriber, eventID string,
 			return fmt.Errorf("%w: event %s for subscriber %q", ErrEventNotParked, eventID, subscriber)
 		}
 
-		handlerCtx := context.WithValue(ctx, txContextKey{}, tx)
+		handlerCtx := ContextWithTx(ctx, tx)
 		if err := handler(handlerCtx, event); err != nil {
 			return fmt.Errorf("handler failed during replay of event %s: %w", eventID, err)
 		}

@@ -60,7 +60,7 @@ pkg/
 │   └── subscriptions/                # Opt-in crash-safe background subscriber runtime
 │       ├── subscriber.go             # Subscriber loop over EventStore.ReadAfter
 │       ├── checkpoint.go             # CheckpointStore/Batch interfaces
-│       ├── gorm_checkpoint.go        # Transactional checkpoints; TxFromContext for handlers
+│       ├── gorm_checkpoint.go        # Transactional checkpoints; TxFromContext for handlers, ContextWithTx for callers grouping appends
 │       ├── parking.go                # Poison-event ParkingLot (park, list, replay)
 │       └── postgres_listener.go      # LISTEN/NOTIFY wake signals (pgx)
 ```
